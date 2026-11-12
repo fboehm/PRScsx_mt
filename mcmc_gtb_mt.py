@@ -169,6 +169,126 @@ def _sample_corr(scatter, dof, nu0=None, psi0=None):
     return R
 
 
+def _corr_logpost(R, scatter, dof, eta):
+    """
+    Log full conditional of a correlation matrix R, up to a constant:
+
+        (eta - 1 - dof/2) log|R| - 0.5 tr(R^{-1} scatter)
+
+    i.e. `dof` draws x_j ~ N(0, R) with sum_j x_j x_j' = scatter, under an
+    LKJ(eta) prior (eta = 1 is uniform over correlation matrices). Returns
+    -inf if R is not positive definite.
+    """
+    try:
+        L = linalg.cholesky(R, lower=True, check_finite=False)
+    except linalg.LinAlgError:
+        return -np.inf
+    logdet = 2.0*np.sum(np.log(np.diag(L)))
+    Z = linalg.solve_triangular(L, scatter, lower=True, check_finite=False)
+    tr = np.trace(linalg.solve_triangular(L, Z.T, lower=True, check_finite=False))
+    return (eta - 1.0 - 0.5*dof)*logdet - 0.5*tr
+
+
+def _sample_corr_exact(R, scatter, dof, eta=1.0, margin=1e-9):
+    """
+    One Gibbs sweep over the off-diagonal elements of a correlation matrix,
+    targeting its exact full conditional (see _corr_logpost). Any dimension.
+
+    Unlike _sample_corr, the diagonal is held at 1 throughout: nothing is drawn
+    as a covariance and rescaled. That distinction matters whenever
+    diag(scatter) != dof, i.e. whenever the model's scale is pinned elsewhere
+    (here by the psi <= 1 bound). A rescaled covariance draw then returns the
+    sample correlation of the scatter with no restoring force, and iterating it
+    against the beta update drives |r| to the boundary.
+
+    Each element r_tu is updated given the rest (Barnard, McCulloch & Meng
+    2000): det R is quadratic in r_tu, so the values keeping R positive
+    definite form an interval (lo, hi) found from three determinants, and r_tu
+    is slice-sampled inside it with shrinkage (Neal 2003). No tuning constants.
+    Cost per sweep is T(T-1)/2 elements x a handful of T x T Choleskys, so
+    O(T^5) -- negligible next to the LD-block solves for any realistic T.
+
+    Returns a new matrix; `R` is not modified.
+    """
+    D = R.shape[0]
+    if D == 1:
+        return np.ones((1, 1))
+    R = R.copy()
+    scatter = 0.5*(scatter + scatter.T)
+    pairs = [(t, u) for t in range(D) for u in range(t+1, D)]
+    for k in random.permutation(len(pairs)):
+        t, u = pairs[k]
+        x0 = R[t, u]
+
+        def with_r(r):
+            R[t, u] = r; R[u, t] = r
+            return R
+
+        # det R(r) = qa r^2 + qb r + qc, concave; PD iff r lies between its roots
+        f0 = linalg.det(with_r(0.0)); f1 = linalg.det(with_r(1.0)); fm = linalg.det(with_r(-1.0))
+        qc = f0; qa = 0.5*(f1 + fm) - f0; qb = 0.5*(f1 - fm)
+        disc = qb*qb - 4.0*qa*qc
+        if not (qa < 0.0 and disc > 0.0):
+            with_r(x0)
+            continue
+        r1 = (-qb + np.sqrt(disc))/(2.0*qa); r2 = (-qb - np.sqrt(disc))/(2.0*qa)
+        lo = max(min(r1, r2), -1.0) + margin; hi = min(max(r1, r2), 1.0) - margin
+        if not (lo < x0 < hi):
+            with_r(x0)
+            continue
+
+        y = _corr_logpost(with_r(x0), scatter, dof, eta) + np.log(random.rand())
+        x1 = x0
+        for _ in range(200):
+            x1 = lo + (hi - lo)*random.rand()
+            if _corr_logpost(with_r(x1), scatter, dof, eta) > y:
+                break
+            if x1 < x0:
+                lo = x1
+            else:
+                hi = x1
+        else:
+            x1 = x0
+        with_r(x1)
+    return R
+
+
+def _sample_sigma_mvcs(sigma0, shape, A, B, n_steps=3):
+    """
+    Draw the residual variance sigma_t from its exact full conditional under a
+    correlated (mvcs) prior:
+
+        p(sigma) ~ sigma^{-shape-1} exp(-A/sigma - B/sqrt(sigma)),   A > 0.
+
+    With beta_jt = sqrt(sigma_t/n_t) alpha_jt and alpha_j ~ N(0, psi_j R), the
+    prior quadratic form alpha_j' R^{-1} alpha_j / psi_j has a term in 1/sigma_t
+    (the R^{-1}_tt diagonal, folded into A with the likelihood) AND a term in
+    1/sqrt(sigma_t) (the cross-trait part, B). B is what the conjugate
+    inverse-gamma update leaves out. It is typically negative and cancels most
+    of the R^{-1}_tt term, which is of order 1/(1-r^2); dropping it inflates
+    sigma by about that factor, and sigma then diverges geometrically once
+    1-r^2 < p/(n+p).
+
+    In v = sigma^{-1/2} the density is v^{2*shape-1} exp(-A v^2 - B v), a
+    modified half-normal (Sun, Kong & Pal 2021): log-concave, so slice sampling
+    in u = log v, with the width set from the curvature at the mode, moves
+    almost independently in a few steps. Starts from the current value, so the
+    update leaves the exact conditional invariant.
+    """
+    m = 2.0*shape
+    v_mode = (-B + np.sqrt(B*B + 8.0*A*m))/(4.0*A)
+    w = 3.0/np.sqrt(m + 2.0*A*v_mode*v_mode)
+
+    def logf(u):
+        v = np.exp(u)
+        return m*u - A*v*v - B*v
+
+    u = -0.5*np.log(sigma0)
+    for _ in range(n_steps):
+        u = _slice_1d(u, logf, w=w)
+    return float(np.exp(-2.0*u))
+
+
 def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
          n_iter, n_burnin, thin, pop, chrom, out_dir, out_name, meta, write_pst, seed,
          n_trait=1, rho_e=None, lambda_psi=None, cross_trait='mult',
@@ -246,10 +366,22 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                    correlation across BOTH traits and ancestries; both factors
                    learned in-sampler. Ragged ancestry SNP sets handled by
                    presence-pattern caching + data augmentation.
-        Note (mvcs/kron): sigma^2 is updated with the per-trait marginal prior;
-        the cross-condition correlation enters the beta and R updates exactly.
+        Note (mvcs): every update targets its exact full conditional. R_pop
+        is drawn elementwise with unit diagonal (_sample_corr_exact, any
+        number of traits, LKJ(1) prior) and sigma^2 from its non-conjugate
+        conditional (_sample_sigma_mvcs). The one exception is the psi <= 1
+        bound, still applied as a clamp as in PRS-CSx.
+        Note (kron): NOT yet corrected. It still draws its correlation factors
+        as rescaled inverse-Wishart covariances (_sample_corr) and updates
+        sigma^2 without the cross-condition term -- the two defects that
+        pinned mvcs's learned correlation at the boundary. Treat its output as
+        unvalidated.
     """
     print('... MCMC ...')
+    if n_trait > 1 and cross_trait == 'kron':
+        print("WARNING: cross_trait='kron' still uses the rescaled inverse-Wishart "
+              "correlation draw and the non-exact sigma update that were corrected "
+              "for 'mvcs'; its learned correlations are unvalidated.")
     if n_trait > 1:
         print('... multi-trait mode: %d traits ...' % n_trait)
 
@@ -583,12 +715,15 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                 s = {(pp, tt): np.sqrt(sigma[(pp, tt)]/get_n(pp, tt))
                      for pp in range(n_pop) for tt in range(n_trait)}
 
-                # (a) update R_pop via parameter-expanded inverse-Wishart
+                # (a) update R_pop from its exact conditional, unit diagonal held.
+                # Skipped while beta is still at its all-zero start: the scatter
+                # is then 0 and the conditional is improper.
                 for pp in range(n_pop):
                     psi_pp = psi[idx_dict[pp]]                                 # (p_pp,1)
                     A = np.hstack([beta[(pp, tt)]/s[(pp, tt)] for tt in range(n_trait)])  # (p_pp,T)
                     scat = (A/psi_pp).T @ A                                    # T x T scatter
-                    R_cross[pp] = _sample_corr(scat, dof=get_p(pp), nu0=n_trait+1.0)
+                    if np.trace(scat) > 0.0:
+                        R_cross[pp] = _sample_corr_exact(R_cross[pp], scat, dof=get_p(pp))
                     Rinv_cross[pp] = _safe_inv(R_cross[pp])
 
                 # (b) trait-conditional Gibbs for beta, then per-trait sigma
@@ -629,10 +764,19 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                             Cbeta = dinvt_chol @ beta[(pp, tt)][idx_blk]
                             quad += np.dot(Cbeta.ravel(), Cbeta.ravel())
                             mm += blk_size[pp][kk]
-                        # sigma: per-trait marginal prior (see docstring note)
-                        err = max(n_kt/2.0*(1.0-2.0*sum(beta[(pp, tt)]*get_beta_mrg(pp, tt))+quad),
-                                  n_kt/2.0*sum(beta[(pp, tt)]**2/psi_pp))
-                        sigma[(pp, tt)] = 1.0/random.gamma((n_kt+p_kt)/2.0, 1.0/err)
+                        # sigma: exact conditional, sigma^{-(n+p)/2-1} exp(-A/sigma - B/sqrt(sigma)).
+                        # `quad` = beta'(D + Rinv_tt/psi)beta already holds the likelihood
+                        # quadratic plus the Rinv_tt part of the prior; B is the cross-trait
+                        # part (see _sample_sigma_mvcs). As in PRS-CSx, the likelihood
+                        # residual is floored at 0, since a mismatched LD reference can
+                        # drive 1 - 2 beta'beta_mrg + beta'D beta negative.
+                        prior_tt = Rinv[tt, tt]*float(np.sum(beta[(pp, tt)]**2/psi_pp))
+                        resid = 1.0 - 2.0*float(np.sum(beta[(pp, tt)]*get_beta_mrg(pp, tt))) + float(quad) - prior_tt
+                        A_sig = n_kt/2.0*(max(resid, 0.0) + prior_tt)
+                        B_sig = np.sqrt(n_kt)*float(np.sum(beta[(pp, tt)]*cross/psi_pp))
+                        sigma[(pp, tt)] = _sample_sigma_mvcs(sigma[(pp, tt)], (n_kt+p_kt)/2.0, A_sig, B_sig)
+                        # later traits' conditionals see alpha_t = beta_t/s_t at the new sigma_t
+                        s[(pp, tt)] = np.sqrt(sigma[(pp, tt)]/n_kt)
 
                 # (c) delta, shared psi (GIG with q_j = alpha^T Rinv alpha), phi
                 delta = random.gamma(a+b, 1.0/(psi+phi))
