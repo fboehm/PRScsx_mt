@@ -134,6 +134,85 @@ def _gig_trunc1_update(x0, p, psi, chi, tol=1e-10, max_iter=200):
     return np.minimum(np.exp(y1), 1.0)
 
 
+def _slice_vec(x0, logf, w=1.0, m=50, max_shrink=200):
+    """
+    Vectorized univariate slice sampler: one update of each element of x0 under the
+    elementwise log density logf. Stepping out uses Neal's (2003) bounded scheme (at most m
+    steps, split at random between the two sides), which is valid for any density; then the
+    usual shrinkage step.
+    """
+    level = logf(x0) - random.exponential(size=x0.shape)
+    L = x0 - w*random.rand(*x0.shape)
+    R = L + w
+    J = np.floor(m*random.rand(*x0.shape))
+    K = (m - 1) - J
+    act = (J > 0) & (logf(L) > level)
+    while act.any():
+        L = np.where(act, L - w, L); J = np.where(act, J - 1, J)
+        act = (J > 0) & (logf(L) > level)
+    act = (K > 0) & (logf(R) > level)
+    while act.any():
+        R = np.where(act, R + w, R); K = np.where(act, K - 1, K)
+        act = (K > 0) & (logf(R) > level)
+    x1 = x0.copy()
+    todo = np.ones(x0.shape, dtype=bool)
+    for _ in range(max_shrink):
+        if not todo.any():
+            break
+        cand = L + (R - L)*random.rand(*x0.shape)
+        ok = todo & (logf(cand) > level)
+        x1 = np.where(ok, cand, x1)
+        shrink = todo & ~ok
+        L = np.where(shrink & (cand < x0), cand, L)
+        R = np.where(shrink & (cand >= x0), cand, R)
+        todo = shrink
+    return x1
+
+
+def _update_delta(delta, psi, phi, a, b, psi_cap):
+    """
+    delta_j | psi_j, phi. With psi_j ~ Gamma(a, delta_j) on (0,inf) ('clamp' as in PRS-CS, or
+    'none') this is the conjugate Gamma(a+b, psi_j+phi) draw. With psi_j truncated to (0,1]
+    ('truncate') the truncation constant lower_gamma(a, delta_j)/delta_j^a adds a factor
+    1/P(a, delta_j) (P = regularized lower incomplete gamma), so delta_j is updated by a slice
+    step on log(delta_j) instead.
+    """
+    if psi_cap != 'truncate':
+        return random.gamma(a+b, 1.0/(psi+phi))
+    rate = (psi + phi).ravel()
+
+    def logf(eta):
+        with np.errstate(over='ignore', under='ignore', divide='ignore'):
+            d = np.exp(eta)
+            v = (a + b)*eta - d*rate - np.log(gammainc(a, d))
+        return np.where((eta > -50.0) & (eta < 50.0) & np.isfinite(v), v, -np.inf)
+
+    eta = _slice_vec(np.log(delta.ravel()), logf)
+    return np.exp(eta).reshape(delta.shape)
+
+
+def _update_psi(psi, shape, delta, xx, psi_cap):
+    """
+    Shared psi_j | delta_j, effects: GIG(shape_j, 2*delta_j, xx_j). 'clamp' (PRS-CS) draws it
+    untruncated and sets values above 1 to 1; 'none' leaves it untruncated; 'truncate'
+    samples it restricted to (0,1] exactly. 'clamp' consumes the random stream exactly as
+    the inline update it replaced, so default runs are bit-identical to 3fb1b99.
+    """
+    if psi_cap == 'truncate':
+        return _gig_trunc1_update(psi[:, 0], shape, 2.0*delta[:, 0], xx[:, 0]).reshape(psi.shape)
+    for jj in range(psi.shape[0]):
+        while True:
+            try:
+                psi[jj] = gigrnd.gigrnd(shape[jj], 2.0*delta[jj, 0], xx[jj, 0])
+            except:
+                continue
+            else:
+                break
+    if psi_cap == 'clamp':
+        psi[psi>1] = 1.0
+    return psi
+
+
 def _safe_inv(R, jitter=1e-8):
     """Invert a (small) symmetric PD matrix, adding jitter if needed."""
     D = R.shape[0]
@@ -292,7 +371,7 @@ def _sample_sigma_mvcs(sigma0, shape, A, B, n_steps=3):
 def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
          n_iter, n_burnin, thin, pop, chrom, out_dir, out_name, meta, write_pst, seed,
          n_trait=1, rho_e=None, lambda_psi=None, cross_trait='mult',
-         alpha_psi=1.0, c_lam=1.0, d_lam=1.0, psi_trait_cap='truncate'):
+         alpha_psi=1.0, c_lam=1.0, d_lam=1.0, psi_trait_cap='truncate', psi_cap='clamp'):
     """
     Multi-trait MCMC sampler.
 
@@ -354,6 +433,13 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
         assumes. 'clamp' draws from the untruncated conditional and sets values above 1
         to 1, as PRS-CS does for psi; this puts a point mass at 1, biases psi_trait upward,
         and drives a learned lambda_t toward 0. Only used by cross_trait='mult'.
+    psi_cap : str
+        Treatment of the shared local shrinkage psi_j ~ Gamma(a, delta_j) under
+        cross_trait='mvcs'. 'clamp' (default) follows PRS-CS: draws above 1 are set to 1.
+        'truncate' gives psi_j a prior truncated to (0,1], sampled exactly, with the delta_j
+        update corrected for the truncation constant. 'none' leaves psi_j on (0, inf), the
+        untruncated gamma-gamma prior. Experimental (branch exp/mvcs-psi-cap): a diagnostic
+        for whether the cap drives mvcs's correlation overshoot at large GWAS N.
     cross_trait : str
         Cross-trait sharing scheme for multi-trait mode:
           'mult' : multiplicative scalar modulators psi * psi_trait (original;
@@ -384,6 +470,11 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
               "for 'mvcs'; its learned correlations are unvalidated.")
     if n_trait > 1:
         print('... multi-trait mode: %d traits ...' % n_trait)
+
+    if psi_cap not in ('clamp', 'truncate', 'none'):
+        raise ValueError("psi_cap must be 'clamp', 'truncate' or 'none'")
+    if psi_cap != 'clamp' and not (n_trait > 1 and cross_trait == 'mvcs'):
+        raise ValueError("psi_cap other than 'clamp' is only implemented for cross_trait='mvcs'")
 
     # seed
     if seed != None:
@@ -458,6 +549,7 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                 sigma[(pp, tt)] = 1.0
 
     psi = np.ones((p_tot, 1))
+    delta = np.ones((p_tot, 1))        # current value needed by the truncated delta update
 
     # Trait-specific modulators (only when n_trait > 1 and cross_trait='mult')
     if n_trait > 1 and cross_trait == 'mult':
@@ -779,7 +871,7 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                         s[(pp, tt)] = np.sqrt(sigma[(pp, tt)]/n_kt)
 
                 # (c) delta, shared psi (GIG with q_j = alpha^T Rinv alpha), phi
-                delta = random.gamma(a+b, 1.0/(psi+phi))
+                delta = _update_delta(delta, psi, phi, a, b, psi_cap)
                 xx = np.zeros((p_tot, 1))
                 for pp in range(n_pop):
                     Rinv = Rinv_cross[pp]
@@ -787,15 +879,7 @@ def mcmc(a, b, phi, snp_dict, beta_mrg, frq_dict, idx_dict, n, ld_blk, blk_size,
                                    for tt in range(n_trait)])
                     q = np.einsum('it,tu,iu->i', A, Rinv, A)
                     xx[idx_dict[pp]] += q.reshape(-1, 1)
-                for jj in range(p_tot):
-                    while True:
-                        try:
-                            psi[jj] = gigrnd.gigrnd(a-0.5*n_grp[jj]*n_trait, 2.0*delta[jj,0], xx[jj,0])
-                        except:
-                            continue
-                        else:
-                            break
-                psi[psi>1] = 1.0
+                psi = _update_psi(psi, a-0.5*n_grp*n_trait, delta, xx, psi_cap)
                 if phi_updt == True:
                     w = random.gamma(1.0, 1.0/(phi+1.0))
                     phi = random.gamma(p_tot*b+0.5, 1.0/(delta.sum()+w))
